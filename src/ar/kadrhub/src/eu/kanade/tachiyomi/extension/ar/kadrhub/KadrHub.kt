@@ -46,33 +46,32 @@ abstract class KadrHub : KeiSource() {
      * Text chapters are rendered to PNG pages locally by this interceptor.
      * The pseudo host is never sent to the internet.
      */
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
-        addInterceptor { chain ->
-            val request = chain.request()
-            if (request.url.host != NOVEL_PAGE_HOST) {
-                chain.proceed(request)
-            } else {
-                val encodedText = request.url.queryParameter("text")
-                    ?: return@addInterceptor chain.proceed(request)
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor { chain ->
+        val request = chain.request()
+        if (request.url.host != NOVEL_PAGE_HOST) {
+            chain.proceed(request)
+        } else {
+            val encodedText = request.url.queryParameter("text")
+                ?: return@addInterceptor chain.proceed(request)
 
-                val pageText = runCatching {
-                    String(
-                        Base64.decode(encodedText, Base64.URL_SAFE or Base64.NO_WRAP),
-                        Charsets.UTF_8,
-                    )
-                }.getOrNull() ?: ""
+            val pageText = runCatching {
+                String(
+                    Base64.decode(encodedText, Base64.URL_SAFE or Base64.NO_WRAP),
+                    Charsets.UTF_8,
+                )
+            }.getOrNull() ?: ""
 
-                val png = renderNovelPage(pageText)
-                Response.Builder()
-                    .request(request)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .header("Content-Type", "image/png")
-                    .body(png.toResponseBody("image/png".toMediaType()))
-                    .build()
-            }
+            val png = renderNovelPage(pageText)
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "image/png")
+                .body(png.toResponseBody("image/png".toMediaType()))
+                .build()
         }
+    }
 
     private suspend fun browse(path: String, page: Int): MangasPage {
         val url = baseUrl.toHttpUrl().newBuilder()
