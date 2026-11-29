@@ -260,11 +260,9 @@ abstract class KadrHub : KeiSource() {
         else -> SManga.UNKNOWN
     }
 
-    private fun hasLabel(text: String, label: String): Boolean =
-        Regex("(^|\\s)" + Regex.escape(label) + "(\\s|$)").containsMatchIn(text)
+    private fun hasLabel(text: String, label: String): Boolean = Regex("(^|\\s)" + Regex.escape(label) + "(\\s|$)").containsMatchIn(text)
 
-    private fun findStatusLabel(text: String): String? =
-        STATUS_LABELS.firstOrNull { hasLabel(text, it) }
+    private fun findStatusLabel(text: String): String? = STATUS_LABELS.firstOrNull { hasLabel(text, it) }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
