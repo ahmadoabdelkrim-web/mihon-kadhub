@@ -4,11 +4,11 @@ Arabic source extension for [KadrHub](https://kadrhub.com/).
 
 ## Features
 
-- Browse the KadrHub library.
-- View the latest chapter feed.
-- Search for titles (uses the site's search routes, with a limited library fallback).
+- Browse the KadrHub library and latest releases.
+- Search for titles, with a limited library fallback.
 - Load series details and chapter lists.
-- Read chapter pages as image pages.
+- Extract chapter numbers and keep the chapter list in numerical order.
+- Read image chapters with improved lazy-image and page-order extraction.
 
 ## Build
 
@@ -19,19 +19,18 @@ This repository uses the current Keiyoushi extension build system.
 3. Select **Run workflow** on the `main` branch.
 4. When the run succeeds, download the `kadrhub-mihon-extension` artifact.
 
-The workflow checks out the Keiyoushi build system and builds this source as an Arabic extension.
-
 ## Development status
 
-- Release APK build passed on 2026-11-29 using the Keiyoushi 1.6 build system.
-- The artifact is named `tachiyomi-ar.kadrhub-v1.6.1.apk`.
-- Runtime behavior has not yet been verified inside Mihon. The HTML selectors, search results, chapter ordering, and image loading still need an in-app test against the live site.
+- Version **1.6.2** built successfully on 2026-11-29.
+- The release APK is `tachiyomi-ar.kadrhub-v1.6.2.apk`.
+- The APK archive was checked after download.
+- The updated chapter parsing, page ordering, and larger-image selection still require an in-app test against the live website.
 
-The source routes are based on the public KadrHub pages:
+The known site routes include:
 
 - `/series` — library
-- `/latest` — latest chapters
+- `/latest` — latest releases
 - `/series/{slug}` — series
-- `/series/{slug}/chapter-{slug}` — chapter
+- `/series/{slug}/chapter-{number}` — chapter
 
-Search is best-effort until the site's actual search request has been verified.
+Search routing remains best-effort until the site's live search request is verified.
