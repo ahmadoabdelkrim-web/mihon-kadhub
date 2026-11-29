@@ -526,8 +526,10 @@ abstract class KadrHub : KeiSource() {
 
             val metadataContainer = containers.firstOrNull { container ->
                 container.select("a[href*='/genres/']").isNotEmpty() ||
-                    (CHAPTER_GENRES_REGEX.containsMatchIn(container.text()) &&
-                        TYPE_LABELS.any { container.text().contains(it, ignoreCase = true) })
+                    (
+                        CHAPTER_GENRES_REGEX.containsMatchIn(container.text()) &&
+                            TYPE_LABELS.any { container.text().contains(it, ignoreCase = true) }
+                        )
             } ?: containers.last()
 
             val cardText = metadataContainer.text()
