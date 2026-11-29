@@ -172,7 +172,8 @@ abstract class KadrHub : KeiSource() {
 
     private fun cleanChapterName(value: String, url: HttpUrl): String {
         val normalized = value.replace(WHITESPACE_REGEX, " ").trim()
-        val withoutMetadata = normalized.substringBefore(METADATA_REGEX).trim()
+        val metadataStart = METADATA_REGEX.find(normalized)?.range?.first
+        val withoutMetadata = metadataStart?.let(normalized::substring)?.trim() ?: normalized
         return withoutMetadata.ifBlank { url.pathSegments.last() }
     }
 
@@ -366,13 +367,13 @@ abstract class KadrHub : KeiSource() {
 
     companion object {
         private val WHITESPACE_REGEX = Regex("\\s+")
-        private val METADATA_REGEX = Regex("""\\s+(?:منذ\\s+|قبل\\s+|فريق\\s+كادر|مشاهدة\\s+)""")
+        private val METADATA_REGEX = Regex("""\s+(?:منذ\s+|قبل\s+|فريق\s+كادر|مشاهدة\s+)""")
         private val CHAPTER_NUMBER_REGEX = Regex(
-            """(?:الفصل|فصل|chapter|ch\\.?)\\s*([0-9]+(?:[.,][0-9]+)?)""",
+            """(?:الفصل|فصل|chapter|ch\.?)\s*([0-9]+(?:[.,][0-9]+)?)""",
             RegexOption.IGNORE_CASE,
         )
         private val SLUG_NUMBER_REGEX = Regex("""(?:chapter|ch)[-_ ]*([0-9]+(?:[.,][0-9]+)?)""", RegexOption.IGNORE_CASE)
-        private val PAGE_NUMBER_REGEX = Regex("""(?:صفحة|page)\\s*(\\d+)""", RegexOption.IGNORE_CASE)
-        private val COVER_PREFIX_REGEX = Regex("""^غلاف\\s+(?:مانجا|مانهوا|مانها|رواية)\\s*""")
+        private val PAGE_NUMBER_REGEX = Regex("""(?:صفحة|page)\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val COVER_PREFIX_REGEX = Regex("""^غلاف\s+(?:مانجا|مانهوا|مانها|رواية)\s*""")
     }
 }
