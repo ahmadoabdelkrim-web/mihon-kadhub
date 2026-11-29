@@ -68,6 +68,7 @@ abstract class KadrHub : KeiSource() {
         val genres = data?.parseAs<List<GenreData>>().orEmpty()
         return FilterList(
             TypeFilter(),
+            StatusFilter(),
             GenreFilter(genres.map { GenreOption(it.name, it.slug) }),
         )
     }
@@ -121,6 +122,7 @@ abstract class KadrHub : KeiSource() {
         filters: FilterList,
     ): MangasPage {
         val type = filters.firstInstanceOrNull<TypeFilter>()?.selected.orEmpty()
+        val status = filters.firstInstanceOrNull<StatusFilter>()?.selected.orEmpty()
         val genreFilter = filters.firstInstanceOrNull<GenreFilter>()
         val includedGenres = genreFilter?.included.orEmpty()
         val excludedGenres = genreFilter?.excluded.orEmpty()
@@ -144,6 +146,7 @@ abstract class KadrHub : KeiSource() {
             val mangas = filterMangaList(
                 parseMangaList(document),
                 type,
+                status,
                 includedGenres,
                 excludedGenres,
                 firstIncluded?.name,
@@ -181,7 +184,7 @@ abstract class KadrHub : KeiSource() {
 
             val mangas = parseMangaList(document)
             if (mangas.isNotEmpty()) {
-                val filtered = filterMangaList(mangas, type, includedGenres, excludedGenres)
+                val filtered = filterMangaList(mangas, type, status, includedGenres, excludedGenres)
                 if (filtered.isNotEmpty() || (type.isBlank() && includedGenres.isEmpty() && excludedGenres.isEmpty())) {
                     return MangasPage(filtered, hasNextPage(document, page))
                 }
@@ -205,6 +208,7 @@ abstract class KadrHub : KeiSource() {
             filterMangaList(
                 parseMangaList(document),
                 type,
+                status,
                 includedGenres,
                 excludedGenres,
                 firstIncluded?.name,
@@ -221,6 +225,7 @@ abstract class KadrHub : KeiSource() {
     private fun filterMangaList(
         mangas: List<SManga>,
         type: String,
+        status: String,
         includedGenres: List<String>,
         excludedGenres: List<String>,
         serverIncludedGenre: String? = null,
@@ -232,6 +237,8 @@ abstract class KadrHub : KeiSource() {
 
         val typeMatches = type.isBlank() || type == "الكل" ||
             metadata.any { it.equals(type, ignoreCase = true) }
+        val statusMatches = status.isBlank() || status == "الكل" ||
+            manga.status == toMangaStatus(status)
         val remainingIncludes = includedGenres.filterNot {
             it.equals(serverIncludedGenre, ignoreCase = true)
         }
@@ -242,8 +249,22 @@ abstract class KadrHub : KeiSource() {
             metadata.any { it.equals(genre, ignoreCase = true) }
         }
 
-        typeMatches && includesMatch && excludesMatch
+        typeMatches && statusMatches && includesMatch && excludesMatch
     }
+
+    private fun toMangaStatus(label: String?): Int = when (label) {
+        "مستمر" -> SManga.ONGOING
+        "مكتمل" -> SManga.COMPLETED
+        "متوقف" -> SManga.ON_HIATUS
+        "ملغى" -> SManga.CANCELLED
+        else -> SManga.UNKNOWN
+    }
+
+    private fun hasLabel(text: String, label: String): Boolean =
+        Regex("(^|\\s)" + Regex.escape(label) + "(\\s|$)").containsMatchIn(text)
+
+    private fun findStatusLabel(text: String): String? =
+        STATUS_LABELS.firstOrNull { hasLabel(text, it) }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
@@ -525,10 +546,14 @@ abstract class KadrHub : KeiSource() {
             )
 
             val metadataContainer = containers.firstOrNull { container ->
+                val text = container.text()
                 container.select("a[href*='/genres/']").isNotEmpty() ||
                     (
-                        CHAPTER_GENRES_REGEX.containsMatchIn(container.text()) &&
-                            TYPE_LABELS.any { container.text().contains(it, ignoreCase = true) }
+                        TYPE_LABELS.any { hasLabel(text, it) } &&
+                            (
+                                STATUS_LABELS.any { hasLabel(text, it) } ||
+                                    CHAPTER_GENRES_REGEX.containsMatchIn(text)
+                                )
                         )
             } ?: containers.last()
 
@@ -565,16 +590,15 @@ abstract class KadrHub : KeiSource() {
                 ?.filter { it.isNotBlank() }
                 .orEmpty()
             val genres = (linkedGenres.ifEmpty { textGenres }).distinct()
-            val contentType = TYPE_LABELS.firstOrNull { type ->
-                Regex("(^|\\s)" + Regex.escape(type) + "(\\s|$)")
-                    .containsMatchIn(cardText)
-            }
+            val contentType = TYPE_LABELS.firstOrNull { hasLabel(cardText, it) }
+            val statusLabel = findStatusLabel(cardText)
 
             result[seriesUrl.encodedPath] = SManga.create().apply {
                 setUrlWithoutDomain(seriesUrl.encodedPath)
                 this.title = title
                 thumbnail_url = image
                 genre = (listOfNotNull(contentType) + genres).distinct().joinToString()
+                status = toMangaStatus(statusLabel)
             }
         }
 
@@ -609,11 +633,7 @@ abstract class KadrHub : KeiSource() {
             thumbnail_url = cover
             this.description = description
             genre = genres.joinToString()
-            status = when {
-                pageText.contains("مكتمل") || pageText.contains("مكتملة") -> SManga.COMPLETED
-                pageText.contains("مستمر") || pageText.contains("مستمرة") -> SManga.ONGOING
-                else -> SManga.UNKNOWN
-            }
+            status = toMangaStatus(findStatusLabel(pageText))
         }
     }
 
@@ -681,6 +701,10 @@ abstract class KadrHub : KeiSource() {
         val selected: String get() = TYPE_OPTIONS.getOrElse(state) { "الكل" }
     }
 
+    private class StatusFilter : Filter.Select<String>("حالة العمل", STATUS_OPTIONS) {
+        val selected: String get() = STATUS_OPTIONS.getOrElse(state) { "الكل" }
+    }
+
     private class GenreOption(name: String, val slug: String) : Filter.TriState(name)
 
     private class GenreFilter(options: List<GenreOption>) : Filter.Group<GenreOption>("التصنيفات", options) {
@@ -692,6 +716,8 @@ abstract class KadrHub : KeiSource() {
     companion object {
         private val TYPE_OPTIONS = arrayOf("الكل", "رواية", "مانهوا", "مانجا", "مانها", "كوميك", "ون شوت")
         private val TYPE_LABELS = TYPE_OPTIONS.drop(1).sortedByDescending { it.length }
+        private val STATUS_OPTIONS = arrayOf("الكل", "مستمر", "مكتمل", "متوقف", "ملغى")
+        private val STATUS_LABELS = STATUS_OPTIONS.drop(1)
         private val GENRE_COUNT_REGEX = Regex("""\s+[\d,٬،.]+\s+عمل.*$""")
         private val CHAPTER_GENRES_REGEX = Regex("""(?:فصل|الفصل|Chapter)\s*[٠-٩0-9۰-۹]+(?:[.,٫][٠-٩0-9۰-۹]+)?\s*(.+)$""", RegexOption.IGNORE_CASE)
         private val RATING_SUFFIX_REGEX = Regex("""\s+\d+(?:[.,]\d+)?\s*[★⭐].*$""")
