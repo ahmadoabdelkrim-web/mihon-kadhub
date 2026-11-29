@@ -10,6 +10,7 @@ import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.util.Base64
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -21,6 +22,11 @@ import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonElement
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -41,6 +47,30 @@ abstract class KadrHub : KeiSource() {
     override suspend fun getPopularManga(page: Int): MangasPage = browse("series", page)
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = browse("latest", page)
+
+    override val supportsFilterFetching = true
+
+    override suspend fun fetchFilterData(): JsonElement {
+        val document = client.get("$baseUrl/genres", Fetch.DOCUMENT).asJsoup()
+        val genres = document.select("a[href*='/genres/']").mapNotNull { element ->
+            val url = runCatching { element.absUrl("href").toHttpUrl() }.getOrNull()
+                ?: return@mapNotNull null
+            val slug = url.pathSegments.lastOrNull()?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val name = element.text().replace(GENRE_COUNT_REGEX, "").trim()
+            if (name.isBlank()) null else GenreData(name, slug)
+        }.distinctBy { it.slug }
+
+        return genres.toJsonElement()
+    }
+
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val genres = data?.parseAs<List<GenreData>>().orEmpty()
+        return FilterList(
+            TypeFilter(),
+            GenreFilter(genres.map { GenreOption(it.name, it.slug) }),
+        )
+    }
 
     /**
      * Text chapters are rendered to PNG pages locally by this interceptor.
@@ -90,7 +120,37 @@ abstract class KadrHub : KeiSource() {
         query: String,
         filters: FilterList,
     ): MangasPage {
+        val type = filters.firstInstanceOrNull<TypeFilter>()?.selected.orEmpty()
+        val genreFilter = filters.firstInstanceOrNull<GenreFilter>()
+        val includedGenres = genreFilter?.included.orEmpty()
+        val excludedGenres = genreFilter?.excluded.orEmpty()
+        val firstIncluded = genreFilter?.includedOptions?.firstOrNull()
         val base = baseUrl.toHttpUrl()
+
+        val listingPath = when {
+            firstIncluded != null -> "genres/" + firstIncluded.slug
+            type == "رواية" -> "novels"
+            else -> "series"
+        }
+
+        if (query.isBlank()) {
+            val url = base.newBuilder()
+                .apply {
+                    listingPath.split('/').forEach(::addPathSegment)
+                    if (page > 1) addQueryParameter("page", page.toString())
+                }
+                .build()
+            val document = client.get(url, Fetch.DOCUMENT).asJsoup()
+            val mangas = filterMangaList(
+                parseMangaList(document),
+                type,
+                includedGenres,
+                excludedGenres,
+                firstIncluded?.name,
+            )
+            return MangasPage(mangas, hasNextPage(document, page))
+        }
+
         val searchUrls = listOf(
             base.newBuilder()
                 .addPathSegment("search")
@@ -121,16 +181,19 @@ abstract class KadrHub : KeiSource() {
 
             val mangas = parseMangaList(document)
             if (mangas.isNotEmpty()) {
-                return MangasPage(mangas, hasNextPage(document, page))
+                val filtered = filterMangaList(mangas, type, includedGenres, excludedGenres)
+                if (filtered.isNotEmpty() || (type.isBlank() && includedGenres.isEmpty() && excludedGenres.isEmpty())) {
+                    return MangasPage(filtered, hasNextPage(document, page))
+                }
             }
         }
 
         // Fallback for search routes that are unavailable or have changed.
         val matches = linkedMapOf<String, SManga>()
-        for (libraryPage in 1..5) {
+        for (libraryPage in page..(page + 4)) {
             val url = base.newBuilder()
-                .addPathSegment("series")
                 .apply {
+                    listingPath.split('/').forEach(::addPathSegment)
                     if (libraryPage > 1) addQueryParameter("page", libraryPage.toString())
                 }
                 .build()
@@ -139,7 +202,13 @@ abstract class KadrHub : KeiSource() {
                 client.get(url, Fetch.DOCUMENT).asJsoup()
             }.getOrNull() ?: break
 
-            parseMangaList(document)
+            filterMangaList(
+                parseMangaList(document),
+                type,
+                includedGenres,
+                excludedGenres,
+                firstIncluded?.name,
+            )
                 .filter { it.title.contains(query, ignoreCase = true) }
                 .forEach { matches[it.url] = it }
 
@@ -147,6 +216,33 @@ abstract class KadrHub : KeiSource() {
         }
 
         return MangasPage(matches.values.toList(), false)
+    }
+
+    private fun filterMangaList(
+        mangas: List<SManga>,
+        type: String,
+        includedGenres: List<String>,
+        excludedGenres: List<String>,
+        serverIncludedGenre: String? = null,
+    ): List<SManga> = mangas.filter { manga ->
+        val metadata = manga.genre.orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val typeMatches = type.isBlank() || type == "الكل" ||
+            metadata.any { it.equals(type, ignoreCase = true) }
+        val remainingIncludes = includedGenres.filterNot {
+            it.equals(serverIncludedGenre, ignoreCase = true)
+        }
+        val includesMatch = remainingIncludes.all { genre ->
+            metadata.any { it.equals(genre, ignoreCase = true) }
+        }
+        val excludesMatch = excludedGenres.none { genre ->
+            metadata.any { it.equals(genre, ignoreCase = true) }
+        }
+
+        typeMatches && includesMatch && excludesMatch
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -428,15 +524,25 @@ abstract class KadrHub : KeiSource() {
                 anchor.parent()?.parent()?.parent(),
             )
 
+            val metadataContainer = containers.firstOrNull { container ->
+                container.select("a[href*='/genres/']").isNotEmpty() ||
+                    (CHAPTER_GENRES_REGEX.containsMatchIn(container.text()) &&
+                        TYPE_LABELS.any { container.text().contains(it, ignoreCase = true) })
+            } ?: containers.last()
+
+            val cardText = metadataContainer.text()
+            val rawName = anchor.selectFirst(
+                "[class*=chapter-title], [class*=chapter_name], [class*=title], h1, h2, h3",
+            )?.text()?.takeIf { it.isNotBlank() } ?: anchor.text()
+
             val title = sequenceOf(
-                anchor.selectFirst("[class*=series-title], [class*=manga-title], h1, h2, h3")?.text(),
+                rawName,
                 anchor.selectFirst("img[alt]")?.attr("alt")?.removeCoverPrefix(),
                 containers.drop(1).firstNotNullOfOrNull { container ->
                     container.selectFirst(
                         "[class*=series-title], [class*=manga-title], [class*=card-title], h2, h3",
                     )?.text()
                 },
-                anchor.text(),
             ).filterNotNull()
                 .map { it.trim().replace(WHITESPACE_REGEX, " ").removeCoverPrefix() }
                 .firstOrNull { it.isNotBlank() }
@@ -446,10 +552,27 @@ abstract class KadrHub : KeiSource() {
                 container.selectFirst("img")?.imageUrl()
             }
 
+            val linkedGenres = metadataContainer.select("a[href*='/genres/']")
+                .map { it.text().trim() }
+                .filter { it.isNotBlank() }
+            val textGenres = CHAPTER_GENRES_REGEX.find(cardText)
+                ?.groupValues?.getOrNull(1)
+                ?.replace(RATING_SUFFIX_REGEX, "")
+                ?.split(',', '،')
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+            val genres = (linkedGenres.ifEmpty { textGenres }).distinct()
+            val contentType = TYPE_LABELS.firstOrNull { type ->
+                Regex("(^|\\s)" + Regex.escape(type) + "(\\s|$)")
+                    .containsMatchIn(cardText)
+            }
+
             result[seriesUrl.encodedPath] = SManga.create().apply {
                 setUrlWithoutDomain(seriesUrl.encodedPath)
                 this.title = title
                 thumbnail_url = image
+                genre = (listOfNotNull(contentType) + genres).distinct().joinToString()
             }
         }
 
@@ -549,7 +672,27 @@ abstract class KadrHub : KeiSource() {
             ?.first
     }
 
+    @Serializable
+    private data class GenreData(val name: String, val slug: String)
+
+    private class TypeFilter : Filter.Select<String>("النوع", TYPE_OPTIONS) {
+        val selected: String get() = TYPE_OPTIONS.getOrElse(state) { "الكل" }
+    }
+
+    private class GenreOption(name: String, val slug: String) : Filter.TriState(name)
+
+    private class GenreFilter(options: List<GenreOption>) : Filter.Group<GenreOption>("التصنيفات", options) {
+        val includedOptions get() = state.filter { it.isIncluded() }
+        val included get() = includedOptions.map { it.name }
+        val excluded get() = state.filter { it.isExcluded() }.map { it.name }
+    }
+
     companion object {
+        private val TYPE_OPTIONS = arrayOf("الكل", "رواية", "مانهوا", "مانجا", "مانها", "كوميك", "ون شوت")
+        private val TYPE_LABELS = TYPE_OPTIONS.drop(1).sortedByDescending { it.length }
+        private val GENRE_COUNT_REGEX = Regex("""\s+[\d,٬،.]+\s+عمل.*$""")
+        private val CHAPTER_GENRES_REGEX = Regex("""(?:فصل|الفصل|Chapter)\s*[٠-٩0-9۰-۹]+(?:[.,٫][٠-٩0-9۰-۹]+)?\s*(.+)$""", RegexOption.IGNORE_CASE)
+        private val RATING_SUFFIX_REGEX = Regex("""\s+\d+(?:[.,]\d+)?\s*[★⭐].*$""")
         private const val NOVEL_PAGE_HOST = "novel-pages.kadrhub.invalid"
         private const val NOVEL_PAGE_WIDTH = 1080
         private const val NOVEL_PAGE_HEIGHT = 1600
