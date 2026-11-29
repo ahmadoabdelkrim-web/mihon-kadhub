@@ -1,0 +1,64 @@
+name: Build KadrHub extension
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this extension
+        uses: actions/checkout@v7
+
+      - name: Check out the Keiyoushi build system
+        uses: actions/checkout@v7
+        with:
+          repository: keiyoushi/extensions-source
+          ref: main
+          path: keiyoushi
+
+      - name: Add KadrHub to the build
+        shell: bash
+        run: |
+          mkdir -p keiyoushi/src/ar
+          cp -R src/ar/kadrhub keiyoushi/src/ar/kadrhub
+          python3 - <<'PY'
+          from pathlib import Path
+
+          settings = Path("keiyoushi/settings.gradle.kts")
+          content = settings.read_text(encoding="utf-8")
+          old = "loadAllIndividualExtensions()"
+          new = 'loadIndividualExtension("ar", "kadrhub")'
+          if old not in content:
+              raise SystemExit("Could not locate the Keiyoushi extension loader in settings.gradle.kts")
+          settings.write_text(content.replace(old, new, 1), encoding="utf-8")
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build release APK
+        working-directory: keiyoushi
+        run: ./gradlew :src:ar:kadrhub:assembleRelease --no-daemon
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: kadrhub-mihon-extension
+          path: keiyoushi/src/ar/kadrhub/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
