@@ -4,11 +4,12 @@ Arabic source extension for [KadrHub](https://kadrhub.com/).
 
 ## Features
 
-- Browse the KadrHub library and latest releases.
+- Browse the KadrHub library and latest releases, including novels.
 - Search for titles, with a limited library fallback.
 - Load series details and chapter lists.
 - Extract chapter numbers and keep the chapter list in numerical order.
-- Read image chapters with improved lazy-image and page-order extraction.
+- Read image chapters with lazy-image and page-order extraction.
+- Read text-only novel chapters in Mihon's normal reader: the extension paginates Arabic text and renders each page to a PNG locally inside the extension. No third-party image-rendering service is used.
 
 ## Build
 
@@ -21,16 +22,6 @@ This repository uses the current Keiyoushi extension build system.
 
 ## Development status
 
-- Version **1.6.2** built successfully on 2026-11-29.
-- The release APK is `tachiyomi-ar.kadrhub-v1.6.2.apk`.
-- The APK archive was checked after download.
-- The updated chapter parsing, page ordering, and larger-image selection still require an in-app test against the live website.
-
-The known site routes include:
-
-- `/series` — library
-- `/latest` — latest releases
-- `/series/{slug}` — series
-- `/series/{slug}/chapter-{number}` — chapter
-
-Search routing remains best-effort until the site's live search request is verified.
+- Version **1.6.3** adds local text-to-page rendering for novel chapters.
+- Image chapter extraction remains supported.
+- Novel page extraction and visual layout should be verified in Mihon against the live website, especially for chapters whose HTML layout changes.
