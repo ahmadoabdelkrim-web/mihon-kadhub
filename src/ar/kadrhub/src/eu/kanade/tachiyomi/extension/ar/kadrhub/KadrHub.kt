@@ -50,6 +50,11 @@ abstract class KadrHub : KeiSource() {
                 .apply { if (page > 1) addQueryParameter("page", page.toString()) }
                 .build(),
             base.newBuilder()
+                .addPathSegment("search")
+                .addQueryParameter("query", query)
+                .apply { if (page > 1) addQueryParameter("page", page.toString()) }
+                .build(),
+            base.newBuilder()
                 .addPathSegment("series")
                 .addQueryParameter("search", query)
                 .apply { if (page > 1) addQueryParameter("page", page.toString()) }
@@ -72,7 +77,7 @@ abstract class KadrHub : KeiSource() {
             }
         }
 
-        // Fallback when the site search route is unavailable or has changed.
+        // Fallback for search routes that are unavailable or have changed.
         val matches = linkedMapOf<String, SManga>()
         for (libraryPage in 1..5) {
             val url = base.newBuilder()
@@ -135,7 +140,7 @@ abstract class KadrHub : KeiSource() {
     private fun parseChapterList(document: Document, knownChapters: List<SChapter>): List<SChapter> {
         val knownDates = knownChapters.associate { it.url to it.date_upload }
 
-        return document.select("a[href*='/series/'][href*='/chapter-']")
+        return document.select("a[href*='/chapter-']")
             .mapNotNull { element ->
                 val href = element.absUrl("href").ifBlank { element.attr("href") }
                 val chapterUrl = runCatching { href.toHttpUrl() }.getOrNull() ?: return@mapNotNull null
@@ -145,15 +150,16 @@ abstract class KadrHub : KeiSource() {
                     return@mapNotNull null
                 }
 
-                val chapterName = element.selectFirst("h1, h2, h3, [class*=title]")?.text()
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: element.text().trim().ifBlank { chapterUrl.pathSegments.last() }
+                val rawName = element.selectFirst(
+                    "[class*=chapter-title], [class*=chapter_name], [class*=title], h1, h2, h3",
+                )?.text()?.takeIf { it.isNotBlank() } ?: element.text()
+                val chapterName = cleanChapterName(rawName, chapterUrl)
 
                 val relativeUrl = chapterUrl.encodedPath
                 SChapter.create().apply {
                     setUrlWithoutDomain(relativeUrl)
                     name = chapterName
+                    chapter_number = parseChapterNumber(chapterName, chapterUrl.pathSegments.last())
                     date_upload = parseDate(
                         element.selectFirst("time[datetime]")?.attr("datetime")
                             ?: element.parent()?.selectFirst("time[datetime]")?.attr("datetime"),
@@ -161,22 +167,56 @@ abstract class KadrHub : KeiSource() {
                 }
             }
             .distinctBy { it.url }
+            .sortedByDescending { it.chapter_number }
+    }
+
+    private fun cleanChapterName(value: String, url: HttpUrl): String {
+        val normalized = value.replace(WHITESPACE_REGEX, " ").trim()
+        val withoutMetadata = normalized.substringBefore(METADATA_REGEX).trim()
+        return withoutMetadata.ifBlank { url.pathSegments.last() }
+    }
+
+    private fun parseChapterNumber(name: String, slug: String): Float {
+        val normalized = normalizeDigits("$name $slug")
+        val number = CHAPTER_NUMBER_REGEX.find(normalized)?.groupValues?.get(1)
+            ?: SLUG_NUMBER_REGEX.find(normalized)?.groupValues?.get(1)
+            ?: return -1F
+
+        return number.replace(',', '.').toFloatOrNull() ?: -1F
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
-        val explicitPages = document.select("img[alt*=صفحة], img[alt*=page], img[data-page]")
+        val explicitPages = document.select(
+            "img[alt*=صفحة], img[alt*=page], img[data-page]",
+        )
         val candidates = if (explicitPages.isNotEmpty()) {
             explicitPages
         } else {
-            document.select("main img, article img, [class*=reader] img, [class*=chapter] img")
+            document.select(
+                "[id*=reader] img, [class*=reader] img, [class*=chapter-content] img, " +
+                    "[class*=chapter-reader] img, main article img",
+            )
         }
 
-        return candidates
-            .mapNotNull { it.imageUrl() }
-            .distinct()
-            .mapIndexed { index, imageUrl -> Page(index, imageUrl = imageUrl) }
+        val extracted = candidates.mapIndexedNotNull { index, image ->
+            val imageUrl = image.imageUrl() ?: return@mapIndexedNotNull null
+            val pageNumber = PAGE_NUMBER_REGEX.find(normalizeDigits(image.attr("alt")))
+                ?.groupValues?.get(1)?.toIntOrNull()
+                ?: image.attr("data-page").toIntOrNull()
+            Triple(index, pageNumber, imageUrl)
+        }.distinctBy { it.third }
+
+        val ordered = if (extracted.any { it.second != null }) {
+            extracted.sortedWith(compareBy({ it.second ?: Int.MAX_VALUE }, { it.first }))
+        } else {
+            extracted
+        }
+
+        return ordered.mapIndexed { index, item ->
+            Page(index, imageUrl = item.third)
+        }
     }
 
     private fun parseMangaList(document: Document): List<SManga> {
@@ -189,7 +229,7 @@ abstract class KadrHub : KeiSource() {
             if (url.host != baseUrl.toHttpUrl().host) return@forEach
             if (url.pathSegments.firstOrNull() != "series" || url.pathSegments.size < 2) return@forEach
 
-            // Latest chapter cards can link directly to a chapter. Store the parent series URL.
+            // Latest chapter cards can link to a chapter; Mihon stores the parent series.
             val seriesUrl = baseUrl.toHttpUrl().newBuilder()
                 .addPathSegment("series")
                 .addPathSegment(url.pathSegments[1])
@@ -202,15 +242,19 @@ abstract class KadrHub : KeiSource() {
                 anchor.parent()?.parent()?.parent(),
             )
 
-            val title = containers.firstNotNullOfOrNull { container ->
-                container.selectFirst("h1, h2, h3, [class*=series-title], [class*=manga-title]")?.text()
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-            } ?: anchor.selectFirst("img[alt]")?.attr("alt")?.trim()
-                ?.takeIf { it.isNotBlank() }
-                ?: anchor.text().trim().lineSequence().firstOrNull()?.trim().orEmpty()
-
-            if (title.isBlank()) return@forEach
+            val title = sequenceOf(
+                anchor.selectFirst("[class*=series-title], [class*=manga-title], h1, h2, h3")?.text(),
+                anchor.selectFirst("img[alt]")?.attr("alt")?.removeCoverPrefix(),
+                containers.drop(1).firstNotNullOfOrNull { container ->
+                    container.selectFirst(
+                        "[class*=series-title], [class*=manga-title], [class*=card-title], h2, h3",
+                    )?.text()
+                },
+                anchor.text(),
+            ).filterNotNull()
+                .map { it.trim().replace(WHITESPACE_REGEX, " ").removeCoverPrefix() }
+                .firstOrNull { it.isNotBlank() }
+                ?: return@forEach
 
             val image = containers.firstNotNullOfOrNull { container ->
                 container.selectFirst("img")?.imageUrl()
@@ -229,10 +273,11 @@ abstract class KadrHub : KeiSource() {
     private fun parseMangaDetails(document: Document): SManga {
         val pageText = document.text()
         val title = document.selectFirst("h1")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("meta[property=og:title]")?.attr("content").orEmpty()
 
         val cover = document.selectFirst("meta[property=og:image]")?.attr("content")
-            ?.takeIf { it.startsWith("http") }
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
             ?: document.selectFirst("main img, article img, img[alt]")?.imageUrl()
 
         val description = document.selectFirst(
@@ -241,13 +286,15 @@ abstract class KadrHub : KeiSource() {
             if (element.tagName() == "meta") element.attr("content") else element.text()
         }?.takeIf { it.isNotBlank() }
 
-        val genres = document.select("a[href*='/genres/']")
+        val genres = document.select(
+            "[class*=genre] a, [class*=tag] a, a[href*='/genres/'], a[href*='/genre/']",
+        )
             .map { it.text().trim() }
             .filter { it.isNotBlank() }
             .distinct()
 
         return SManga.create().apply {
-            this.title = title.ifBlank { document.title() }
+            this.title = title.ifBlank { document.title() }.removeCoverPrefix()
             thumbnail_url = cover
             this.description = description
             genre = genres.joinToString()
@@ -262,7 +309,8 @@ abstract class KadrHub : KeiSource() {
     private fun hasNextPage(document: Document, currentPage: Int): Boolean {
         val nextPage = currentPage + 1
         return document.selectFirst(
-            "a[rel=next], a[aria-label*=التالي], a[href*='page=$nextPage']",
+            "a[rel=next], a[aria-label*=التالي], a[href*='page=$nextPage'], " +
+                "a[href*='/page/$nextPage'], a[href*='/page-$nextPage']",
         ) != null
     }
 
@@ -272,14 +320,59 @@ abstract class KadrHub : KeiSource() {
             ?: runCatching { OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrDefault(0L)
     }
 
+    private fun normalizeDigits(value: String): String = buildString {
+        value.forEach { char ->
+            when (char) {
+                in '٠'..'٩' -> append(('0'.code + char.code - '٠'.code).toChar())
+                in '۰'..'۹' -> append(('0'.code + char.code - '۰'.code).toChar())
+                else -> append(char)
+            }
+        }
+    }
+
+    private fun String.removeCoverPrefix(): String =
+        replace(COVER_PREFIX_REGEX, "").trim()
+
     private fun Element.imageUrl(): String? {
-        val attributes = listOf("data-src", "data-lazy-src", "data-original", "data-url", "src")
+        val attributes = listOf(
+            "data-original",
+            "data-src",
+            "data-lazy-src",
+            "data-zoom-image",
+            "data-full",
+            "data-url",
+            "src",
+        )
+
         for (attribute in attributes) {
             val value = absUrl(attribute).ifBlank { attr(attribute) }
             if (value.startsWith("https://") || value.startsWith("http://")) return value
         }
 
-        val srcset = attr("srcset").substringBefore(",").substringBefore(" ").trim()
-        return srcset.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        return attr("srcset")
+            .split(",")
+            .mapNotNull { candidate ->
+                val parts = candidate.trim().split(WHITESPACE_REGEX)
+                val url = parts.firstOrNull()?.takeIf {
+                    it.startsWith("https://") || it.startsWith("http://")
+                } ?: return@mapNotNull null
+                val quality = parts.getOrNull(1)?.removeSuffix("w")?.removeSuffix("x")
+                    ?.toFloatOrNull() ?: 0F
+                url to quality
+            }
+            .maxByOrNull { it.second }
+            ?.first
+    }
+
+    companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val METADATA_REGEX = Regex("""\\s+(?:منذ\\s+|قبل\\s+|فريق\\s+كادر|مشاهدة\\s+)""")
+        private val CHAPTER_NUMBER_REGEX = Regex(
+            """(?:الفصل|فصل|chapter|ch\\.?)\\s*([0-9]+(?:[.,][0-9]+)?)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SLUG_NUMBER_REGEX = Regex("""(?:chapter|ch)[-_ ]*([0-9]+(?:[.,][0-9]+)?)""", RegexOption.IGNORE_CASE)
+        private val PAGE_NUMBER_REGEX = Regex("""(?:صفحة|page)\\s*(\\d+)""", RegexOption.IGNORE_CASE)
+        private val COVER_PREFIX_REGEX = Regex("""^غلاف\\s+(?:مانجا|مانهوا|مانها|رواية)\\s*""")
     }
 }
