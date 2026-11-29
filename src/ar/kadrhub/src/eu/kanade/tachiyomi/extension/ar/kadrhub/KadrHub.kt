@@ -1,5 +1,15 @@
 package eu.kanade.tachiyomi.extension.ar.kadrhub
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
+import android.text.TextPaint
+import android.util.Base64
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -13,10 +23,17 @@ import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.ByteArrayOutputStream
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.util.Locale
 
 @Source
 abstract class KadrHub : KeiSource() {
@@ -24,6 +41,38 @@ abstract class KadrHub : KeiSource() {
     override suspend fun getPopularManga(page: Int): MangasPage = browse("series", page)
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = browse("latest", page)
+
+    /**
+     * Text chapters are rendered to PNG pages locally by this interceptor.
+     * The pseudo host is never sent to the internet.
+     */
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder =
+        addInterceptor { chain ->
+            val request = chain.request()
+            if (request.url.host != NOVEL_PAGE_HOST) {
+                chain.proceed(request)
+            } else {
+                val encodedText = request.url.queryParameter("text")
+                    ?: return@addInterceptor chain.proceed(request)
+
+                val pageText = runCatching {
+                    String(
+                        Base64.decode(encodedText, Base64.URL_SAFE or Base64.NO_WRAP),
+                        Charsets.UTF_8,
+                    )
+                }.getOrNull() ?: ""
+
+                val png = renderNovelPage(pageText)
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "image/png")
+                    .body(png.toResponseBody("image/png".toMediaType()))
+                    .build()
+            }
+        }
 
     private suspend fun browse(path: String, page: Int): MangasPage {
         val url = baseUrl.toHttpUrl().newBuilder()
@@ -209,14 +258,151 @@ abstract class KadrHub : KeiSource() {
             Triple(index, pageNumber, imageUrl)
         }.distinctBy { it.third }
 
+        // A novel may contain a cover or a decorative image, but its main content is text.
+        val novelText = if (extracted.size <= 1) extractNovelText(document) else ""
+        if (novelText.length >= MIN_NOVEL_TEXT_LENGTH) {
+            return createNovelPages(novelText, document.selectFirst("h1")?.text().orEmpty())
+        }
+
         val ordered = if (extracted.any { it.second != null }) {
             extracted.sortedWith(compareBy({ it.second ?: Int.MAX_VALUE }, { it.first }))
         } else {
             extracted
         }
 
-        return ordered.mapIndexed { index, item ->
-            Page(index, imageUrl = item.third)
+        if (ordered.isNotEmpty()) {
+            return ordered.mapIndexed { index, item ->
+                Page(index, imageUrl = item.third)
+            }
+        }
+
+        // Keep support for short text-only chapters as well.
+        return if (novelText.isNotBlank()) {
+            createNovelPages(novelText, document.selectFirst("h1")?.text().orEmpty())
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun extractNovelText(document: Document): String {
+        val candidates = document.select(
+            "article, main, [class*=novel-content], [class*=chapter-content], " +
+                "[class*=reader-content], [class*=chapter-text], [class*=prose], " +
+                "[id*=chapter-content], [id*=reader]",
+        )
+
+        return candidates
+            .mapNotNull { element ->
+                val content = element.clone()
+                content.select(
+                    "script, style, noscript, nav, aside, header, footer, button, form, " +
+                        "[class*=comment], [id*=comment], [class*=related], [class*=share], " +
+                        "[class*=breadcrumb], [class*=pagination], [class*=toolbar], [class*=advert]",
+                ).remove()
+
+                val paragraphs = content.select("p")
+                    .map { it.text().trim() }
+                    .filter { it.isNotBlank() }
+
+                val rawText = if (paragraphs.isNotEmpty()) {
+                    paragraphs.joinToString("\n\n")
+                } else {
+                    content.wholeText()
+                }
+
+                rawText
+                    .replace('\u00A0', ' ')
+                    .replace(Regex("[ \\t]+\\n"), "\n")
+                    .replace(Regex("\\n{3,}"), "\n\n")
+                    .trim()
+                    .takeIf { it.length >= MIN_SHORT_NOVEL_TEXT_LENGTH }
+            }
+            .maxByOrNull { it.length }
+            ?: ""
+    }
+
+    private fun createNovelPages(novelText: String, chapterTitle: String): List<Page> {
+        val textPages = paginateNovel(novelText)
+        if (textPages.isEmpty()) return emptyList()
+
+        return textPages.mapIndexed { index, textPage ->
+            val pageText = if (index == 0 && chapterTitle.isNotBlank()) {
+                "$chapterTitle\n\n$textPage"
+            } else {
+                textPage
+            }
+
+            val encoded = Base64.encodeToString(
+                pageText.toByteArray(Charsets.UTF_8),
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+            )
+            val imageUrl = "https://$NOVEL_PAGE_HOST/render.png?text=$encoded"
+            Page(index, imageUrl = imageUrl)
+        }
+    }
+
+    private fun paginateNovel(text: String): List<String> {
+        val normalized = text.trim()
+        if (normalized.isEmpty()) return emptyList()
+
+        val pages = mutableListOf<String>()
+        var start = 0
+        while (start < normalized.length) {
+            var end = (start + MAX_NOVEL_PAGE_CHARS).coerceAtMost(normalized.length)
+            if (end < normalized.length) {
+                val split = normalized.lastIndexOfAny(
+                    charArrayOf(' ', '\n', '\t'),
+                    end,
+                )
+                if (split > start + MAX_NOVEL_PAGE_CHARS / 2) {
+                    end = split + 1
+                }
+            }
+
+            pages += normalized.substring(start, end).trim()
+            start = end
+        }
+
+        return pages.filter { it.isNotBlank() }
+    }
+
+    private fun renderNovelPage(text: String): ByteArray {
+        val bitmap = Bitmap.createBitmap(
+            NOVEL_PAGE_WIDTH,
+            NOVEL_PAGE_HEIGHT,
+            Bitmap.Config.ARGB_8888,
+        )
+
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(35, 35, 35)
+                textSize = 39F
+                typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                textLocale = Locale("ar")
+            }
+
+            val layout = StaticLayout.Builder
+                .obtain(text, 0, text.length, paint, NOVEL_PAGE_WIDTH - 2 * NOVEL_PAGE_PADDING)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setTextDirection(TextDirectionHeuristics.RTL)
+                .setLineSpacing(11F, 1.08F)
+                .setIncludePad(true)
+                .build()
+
+            canvas.save()
+            canvas.translate(NOVEL_PAGE_PADDING.toFloat(), NOVEL_PAGE_PADDING.toFloat())
+            layout.draw(canvas)
+            canvas.restore()
+
+            return ByteArrayOutputStream().use { output ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+                output.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -365,13 +551,24 @@ abstract class KadrHub : KeiSource() {
     }
 
     companion object {
+        private const val NOVEL_PAGE_HOST = "novel-pages.kadrhub.invalid"
+        private const val NOVEL_PAGE_WIDTH = 1080
+        private const val NOVEL_PAGE_HEIGHT = 1600
+        private const val NOVEL_PAGE_PADDING = 82
+        private const val MAX_NOVEL_PAGE_CHARS = 900
+        private const val MIN_SHORT_NOVEL_TEXT_LENGTH = 120
+        private const val MIN_NOVEL_TEXT_LENGTH = 650
+
         private val WHITESPACE_REGEX = Regex("\\s+")
         private val METADATA_REGEX = Regex("""\s+(?:منذ\s+|قبل\s+|فريق\s+كادر|مشاهدة\s+)""")
         private val CHAPTER_NUMBER_REGEX = Regex(
             """(?:الفصل|فصل|chapter|ch\.?)\s*([0-9]+(?:[.,][0-9]+)?)""",
             RegexOption.IGNORE_CASE,
         )
-        private val SLUG_NUMBER_REGEX = Regex("""(?:chapter|ch)[-_ ]*([0-9]+(?:[.,][0-9]+)?)""", RegexOption.IGNORE_CASE)
+        private val SLUG_NUMBER_REGEX = Regex(
+            """(?:chapter|ch)[-_ ]*([0-9]+(?:[.,][0-9]+)?)""",
+            RegexOption.IGNORE_CASE,
+        )
         private val PAGE_NUMBER_REGEX = Regex("""(?:صفحة|page)\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val COVER_PREFIX_REGEX = Regex("""^غلاف\s+(?:مانجا|مانهوا|مانها|رواية)\s*""")
     }
