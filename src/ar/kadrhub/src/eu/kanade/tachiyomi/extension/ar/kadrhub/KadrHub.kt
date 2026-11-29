@@ -331,8 +331,7 @@ abstract class KadrHub : KeiSource() {
         }
     }
 
-    private fun String.removeCoverPrefix(): String =
-        replace(COVER_PREFIX_REGEX, "").trim()
+    private fun String.removeCoverPrefix(): String = replace(COVER_PREFIX_REGEX, "").trim()
 
     private fun Element.imageUrl(): String? {
         val attributes = listOf(
