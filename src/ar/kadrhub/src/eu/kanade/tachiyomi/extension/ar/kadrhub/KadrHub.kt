@@ -9,6 +9,7 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -20,11 +21,9 @@ import java.time.OffsetDateTime
 @Source
 abstract class KadrHub : KeiSource() {
 
-    override suspend fun getPopularManga(page: Int): MangasPage =
-        browse("series", page)
+    override suspend fun getPopularManga(page: Int): MangasPage = browse("series", page)
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage =
-        browse("latest", page)
+    override suspend fun getLatestUpdates(page: Int): MangasPage = browse("latest", page)
 
     private suspend fun browse(path: String, page: Int): MangasPage {
         val url = baseUrl.toHttpUrl().newBuilder()
@@ -60,11 +59,6 @@ abstract class KadrHub : KeiSource() {
                 .addQueryParameter("q", query)
                 .apply { if (page > 1) addQueryParameter("page", page.toString()) }
                 .build(),
-            base.newBuilder()
-                .addPathSegment("search")
-                .addQueryParameter("query", query)
-                .apply { if (page > 1) addQueryParameter("page", page.toString()) }
-                .build(),
         )
 
         for (url in searchUrls) {
@@ -78,7 +72,7 @@ abstract class KadrHub : KeiSource() {
             }
         }
 
-        // Fallback for sites/search routes that change: inspect the first few library pages.
+        // Fallback when the site search route is unavailable or has changed.
         val matches = linkedMapOf<String, SManga>()
         for (libraryPage in 1..5) {
             val url = base.newBuilder()
@@ -106,32 +100,64 @@ abstract class KadrHub : KeiSource() {
         if (url.host != baseUrl.toHttpUrl().host) return null
         if (url.pathSegments.firstOrNull() != "series" || url.pathSegments.size != 2) return null
 
-        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
-        return parseMangaDetails(document).apply {
-            setUrlWithoutDomain(url.encodedPath)
-        }
+        val manga = SManga.create().apply { setUrlWithoutDomain(url.encodedPath) }
+        return fetchMangaUpdate(
+            manga,
+            emptyList(),
+            fetchDetails = true,
+            fetchChapters = false,
+        ).manga()
     }
 
-    override suspend fun getChapterList(manga: SManga): List<SChapter> {
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
 
-        return document.select("a[href*='/chapter-']")
+        val mangaUpdate = if (fetchDetails) {
+            parseMangaDetails(document).apply { setUrlWithoutDomain(manga.url) }
+        } else {
+            manga
+        }
+
+        val chapterUpdate = if (fetchChapters) {
+            parseChapterList(document, chapters)
+        } else {
+            chapters
+        }
+
+        return SMangaUpdate(mangaUpdate, chapterUpdate)
+    }
+
+    private fun parseChapterList(document: Document, knownChapters: List<SChapter>): List<SChapter> {
+        val knownDates = knownChapters.associate { it.url to it.date_upload }
+
+        return document.select("a[href*='/series/'][href*='/chapter-']")
             .mapNotNull { element ->
                 val href = element.absUrl("href").ifBlank { element.attr("href") }
                 val chapterUrl = runCatching { href.toHttpUrl() }.getOrNull() ?: return@mapNotNull null
-                if (chapterUrl.host != baseUrl.toHttpUrl().host) return@mapNotNull null
 
-                val name = element.selectFirst("h1, h2, h3, [class*=title]")?.text()
+                if (chapterUrl.host != baseUrl.toHttpUrl().host) return@mapNotNull null
+                if (chapterUrl.pathSegments.firstOrNull() != "series" || chapterUrl.pathSegments.size < 3) {
+                    return@mapNotNull null
+                }
+
+                val chapterName = element.selectFirst("h1, h2, h3, [class*=title]")?.text()
+                    ?.trim()
                     ?.takeIf { it.isNotBlank() }
                     ?: element.text().trim().ifBlank { chapterUrl.pathSegments.last() }
 
+                val relativeUrl = chapterUrl.encodedPath
                 SChapter.create().apply {
-                    setUrlWithoutDomain(chapterUrl.encodedPath)
-                    this.name = name
+                    setUrlWithoutDomain(relativeUrl)
+                    name = chapterName
                     date_upload = parseDate(
                         element.selectFirst("time[datetime]")?.attr("datetime")
                             ?: element.parent()?.selectFirst("time[datetime]")?.attr("datetime"),
-                    )
+                    ).takeIf { it != 0L } ?: knownDates[relativeUrl] ?: 0L
                 }
             }
             .distinctBy { it.url }
@@ -140,15 +166,7 @@ abstract class KadrHub : KeiSource() {
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
-        // The site's chapter-page image alt text includes the Arabic word "صفحة".
-        // Prefer those explicit page images to avoid collecting covers and UI images.
-        val explicitPages = document.select("img").filter { image ->
-            val alt = image.attr("alt")
-            alt.contains("صفحة", ignoreCase = true) ||
-                alt.contains("page", ignoreCase = true) ||
-                image.hasAttr("data-page")
-        }
-
+        val explicitPages = document.select("img[alt*=صفحة], img[alt*=page], img[data-page]")
         val candidates = if (explicitPages.isNotEmpty()) {
             explicitPages
         } else {
@@ -169,12 +187,24 @@ abstract class KadrHub : KeiSource() {
             val url = runCatching { href.toHttpUrl() }.getOrNull() ?: return@forEach
 
             if (url.host != baseUrl.toHttpUrl().host) return@forEach
-            if (url.pathSegments.size != 2 || url.pathSegments.firstOrNull() != "series") return@forEach
+            if (url.pathSegments.firstOrNull() != "series" || url.pathSegments.size < 2) return@forEach
 
-            val containers = listOfNotNull(anchor, anchor.parent(), anchor.parent()?.parent())
+            // Latest chapter cards can link directly to a chapter. Store the parent series URL.
+            val seriesUrl = url.newBuilder()
+                .encodedPath("/series/${url.pathSegments[1]}")
+                .query(null)
+                .fragment(null)
+                .build()
+
+            val containers = listOfNotNull(
+                anchor,
+                anchor.parent(),
+                anchor.parent()?.parent(),
+                anchor.parent()?.parent()?.parent(),
+            )
+
             val title = containers.firstNotNullOfOrNull { container ->
-                container.selectFirst("h1, h2, h3, [class*=title]")
-                    ?.text()
+                container.selectFirst("h1, h2, h3, [class*=series-title], [class*=manga-title]")?.text()
                     ?.trim()
                     ?.takeIf { it.isNotBlank() }
             } ?: anchor.selectFirst("img[alt]")?.attr("alt")?.trim()
@@ -187,8 +217,8 @@ abstract class KadrHub : KeiSource() {
                 container.selectFirst("img")?.imageUrl()
             }
 
-            result[url.encodedPath] = SManga.create().apply {
-                setUrlWithoutDomain(url.encodedPath)
+            result[seriesUrl.encodedPath] = SManga.create().apply {
+                setUrlWithoutDomain(seriesUrl.encodedPath)
                 this.title = title
                 thumbnail_url = image
             }
@@ -247,9 +277,7 @@ abstract class KadrHub : KeiSource() {
         val attributes = listOf("data-src", "data-lazy-src", "data-original", "data-url", "src")
         for (attribute in attributes) {
             val value = absUrl(attribute).ifBlank { attr(attribute) }
-            if (value.startsWith("https://") || value.startsWith("http://")) {
-                if (!value.startsWith("data:")) return value
-            }
+            if (value.startsWith("https://") || value.startsWith("http://")) return value
         }
 
         val srcset = attr("srcset").substringBefore(",").substringBefore(" ").trim()
