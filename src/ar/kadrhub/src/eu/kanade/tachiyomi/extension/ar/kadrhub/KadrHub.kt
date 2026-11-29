@@ -190,10 +190,9 @@ abstract class KadrHub : KeiSource() {
             if (url.pathSegments.firstOrNull() != "series" || url.pathSegments.size < 2) return@forEach
 
             // Latest chapter cards can link directly to a chapter. Store the parent series URL.
-            val seriesUrl = url.newBuilder()
-                .encodedPath("/series/${url.pathSegments[1]}")
-                .query(null)
-                .fragment(null)
+            val seriesUrl = baseUrl.toHttpUrl().newBuilder()
+                .addPathSegment("series")
+                .addPathSegment(url.pathSegments[1])
                 .build()
 
             val containers = listOfNotNull(
