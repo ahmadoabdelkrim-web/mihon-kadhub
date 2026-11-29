@@ -23,13 +23,15 @@ The workflow checks out the Keiyoushi build system and builds this source as an 
 
 ## Development status
 
-This is an initial implementation. The source routes are based on the public KadrHub pages:
+- Release APK build passed on 2026-11-29 using the Keiyoushi 1.6 build system.
+- The artifact is named `tachiyomi-ar.kadrhub-v1.6.1.apk`.
+- Runtime behavior has not yet been verified inside Mihon. The HTML selectors, search results, chapter ordering, and image loading still need an in-app test against the live site.
+
+The source routes are based on the public KadrHub pages:
 
 - `/series` — library
 - `/latest` — latest chapters
 - `/series/{slug}` — series
 - `/series/{slug}/chapter-{slug}` — chapter
 
-HTML selectors and chapter image extraction still require a successful build and an in-app test against the live site. Search is best-effort until the site's search request is verified.
-
-No APK is considered tested until a successful GitHub Actions build and a Mihon reading test are completed.
+Search is best-effort until the site's actual search request has been verified.
